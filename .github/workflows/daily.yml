@@ -1,0 +1,26 @@
+name: Daily dependency audit
+
+# Audits the public repos listed in repos.txt every day and posts new advisories to Slack.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the Slack message instead of posting it. No state change."
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  audit:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/audit.yml
+    with:
+      repos_file: repos.txt
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
