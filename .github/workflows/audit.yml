@@ -1,0 +1,642 @@
+name: Dependency audit (reusable)
+
+# Audits the lock files of a list of repos and posts NEW advisories to Slack.
+# Call it from another workflow. See README.md for the inputs and secrets.
+
+on:
+  workflow_call:
+    inputs:
+      repos:
+        description: "Repos to audit, one owner/name per line. Empty: read repos_file from the calling repo."
+        type: string
+        default: ""
+      repos_file:
+        description: "File in the calling repo with one owner/name per line."
+        type: string
+        default: repos.txt
+      state_path:
+        description: "File in the calling repo that records the advisories already posted."
+        type: string
+        default: state.json
+      dry_run:
+        description: "Print the Slack message instead of posting it. No state change."
+        type: boolean
+        default: false
+    secrets:
+      SLACK_WEBHOOK_URL:
+        description: "Slack incoming webhook."
+        required: true
+      AUDIT_READ_TOKEN:
+        description: "Fine-grained token with Contents read-only, to read private repos. Optional."
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # One run at a time per calling repo, so two runs never race on the state file.
+    concurrency:
+      group: dependency-audit-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out the calling repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Audit the repos
+        id: audit
+        timeout-minutes: 8
+        shell: python
+        env:
+          REPOS: ${{ inputs.repos }}
+          REPOS_FILE: ${{ inputs.repos_file }}
+          STATE_PATH: ${{ inputs.state_path }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          READ_TOKEN: ${{ secrets.AUDIT_READ_TOKEN || github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          # --- audit script start ---
+          # Audits the lock files of a list of GitHub repos and posts NEW advisories to Slack.
+          # This script lives inside the reusable workflow on purpose: a caller that uses
+          # @v1 then always runs the script from v1. Run it locally with scripts/run-local.sh.
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          TOKEN = os.environ.get("READ_TOKEN", "")
+          DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
+          STATE_PATH = os.environ.get("STATE_PATH") or "state.json"
+          REPOS_FILE = os.environ.get("REPOS_FILE") or "repos.txt"
+          WEBHOOK = os.environ.get("SLACK_WEBHOOK_URL", "")
+          RUN_URL = "{}/{}/actions/runs/{}".format(
+              os.environ.get("GITHUB_SERVER_URL", "https://github.com"),
+              os.environ.get("GITHUB_REPOSITORY", "local/run"),
+              os.environ.get("GITHUB_RUN_ID", "0"),
+          )
+          TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+          SLACK_MAX = 3500  # keep well under Slack's limits so the message reads at a glance
+          CMD_TIMEOUT = 180
+
+          SEVERITY_RANK = {"critical": 0, "high": 1, "moderate": 2, "medium": 2, "low": 3, "info": 4}
+          LOCK_FILES = {
+              "composer.lock": ("composer", "composer.json"),
+              "package-lock.json": ("npm", "package.json"),
+              "yarn.lock": ("yarn", "package.json"),
+              "pnpm-lock.yaml": ("pnpm", "package.json"),
+          }
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          GHSA_RE = re.compile(r"GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}")
+
+
+          class AuditError(Exception):
+              pass
+
+
+          def log(msg):
+              print(msg, flush=True)
+
+
+          # ---------- reading repos ----------
+
+          def read_repo_list():
+              raw = os.environ.get("REPOS", "").strip()
+              if not raw:
+                  if not os.path.exists(REPOS_FILE):
+                      raise SystemExit("No repos given: set the 'repos' input or add {}".format(REPOS_FILE))
+                  with open(REPOS_FILE) as fh:
+                      raw = fh.read()
+              repos = []
+              for line in re.split(r"[\n,]", raw):
+                  line = line.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if not REPO_RE.match(line):
+                      raise SystemExit("Not a valid owner/name: {!r}".format(line))
+                  if line not in repos:
+                      repos.append(line)
+              if not repos:
+                  raise SystemExit("The repo list is empty")
+              return repos
+
+
+          def gh_get(path, raw=False):
+              req = urllib.request.Request(API + path)
+              req.add_header("Accept", "application/vnd.github.raw" if raw else "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              req.add_header("User-Agent", "dependency-audit")
+              if TOKEN:
+                  req.add_header("Authorization", "Bearer " + TOKEN)
+              for attempt in (1, 2):
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return resp.status, resp.read()
+                  except urllib.error.HTTPError as err:
+                      if err.code in (403, 429) and err.headers.get("X-RateLimit-Remaining") == "0":
+                          raise AuditError("GitHub API rate limit reached")
+                      if err.code < 500 or attempt == 2:
+                          return err.code, b""
+                  except urllib.error.URLError as err:
+                      if attempt == 2:
+                          raise AuditError("GitHub API not reachable: {}".format(err.reason))
+
+
+          def fetch_repo_files(repo, workdir):
+              """Write the root lock files and manifests of repo into workdir. Return their names."""
+              status, _ = gh_get("/repos/{}".format(repo))
+              if status in (401, 403, 404):
+                  raise AuditError("cannot read the repo (HTTP {}): check the name and the read token".format(status))
+              if status != 200:
+                  raise AuditError("GitHub API error (HTTP {})".format(status))
+              status, body = gh_get("/repos/{}/contents/".format(repo))
+              if status != 200:
+                  raise AuditError("cannot list the repo root (HTTP {})".format(status))
+              names = {item["name"] for item in json.loads(body) if item.get("type") == "file"}
+              wanted = set()
+              for lock, (_, manifest) in LOCK_FILES.items():
+                  if lock in names:
+                      wanted.update([lock, manifest])
+              for name in sorted(wanted & names):
+                  status, body = gh_get("/repos/{}/contents/{}".format(repo, name), raw=True)
+                  if status != 200:
+                      raise AuditError("cannot download {} (HTTP {})".format(name, status))
+                  with open(os.path.join(workdir, name), "wb") as fh:
+                      fh.write(body)
+              return names & wanted
+
+
+          # ---------- running the audits ----------
+
+          def run(cmd, cwd):
+              env = dict(os.environ)
+              env.update({
+                  "COMPOSER_NO_INTERACTION": "1",
+                  "COREPACK_ENABLE_STRICT": "0",
+                  "NO_UPDATE_NOTIFIER": "1",
+                  "npm_config_update_notifier": "false",
+                  "npm_config_fund": "false",
+                  "YARN_ENABLE_TELEMETRY": "0",
+              })
+              for secret in ("SLACK_WEBHOOK_URL", "READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+                  env.pop(secret, None)
+              try:
+                  proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=CMD_TIMEOUT)
+              except FileNotFoundError:
+                  raise AuditError("{} is not installed".format(cmd[0]))
+              except subprocess.TimeoutExpired:
+                  raise AuditError("{} timed out after {}s".format(" ".join(cmd[:3]), CMD_TIMEOUT))
+              return proc
+
+
+          def npx(package, binary):
+              # npx with a pinned version: no dependency on corepack, which is not always present or working.
+              return ["npx", "--yes", "--package", package, "--", binary]
+
+
+          def first_error_line(proc):
+              text = (proc.stderr or "") + "\n" + (proc.stdout or "")
+              for line in text.splitlines():
+                  line = line.strip()
+                  if line and "DeprecationWarning" not in line and "trace-deprecation" not in line:
+                      return line[:200]
+              return "exit code {}".format(proc.returncode)
+
+
+          def parse_json(proc, tool):
+              try:
+                  return json.loads(proc.stdout)
+              except ValueError:
+                  raise AuditError("{} audit failed: {}".format(tool, first_error_line(proc)))
+
+
+          def advisory_id(*candidates):
+              for value in candidates:
+                  if value:
+                      match = GHSA_RE.search(str(value))
+                      if match:
+                          return match.group(0)
+              for value in candidates:
+                  if value:
+                      return str(value)
+              return "unknown"
+
+
+          def item(package, versions, severity, title, adv_id, link):
+              versions = sorted({v for v in versions if v})
+              return {
+                  "package": package,
+                  "version": ", ".join(versions) if versions else "?",
+                  "severity": {"medium": "moderate"}.get((severity or "unknown").lower(), (severity or "unknown").lower()),
+                  "title": (title or "No title").strip(),
+                  "id": adv_id,
+                  "link": link or "",
+              }
+
+
+          def audit_composer(workdir):
+              proc = run(["composer", "audit", "--locked", "--format=json", "--no-interaction"], workdir)
+              data = parse_json(proc, "composer")
+              with open(os.path.join(workdir, "composer.lock")) as fh:
+                  lock = json.load(fh)
+              installed = {}
+              for pkg in lock.get("packages", []) + lock.get("packages-dev", []):
+                  installed[pkg.get("name", "").lower()] = pkg.get("version", "")
+              advisories = data.get("advisories") or {}
+              found = []
+              for name, entries in advisories.items():
+                  if isinstance(entries, dict):
+                      entries = list(entries.values())
+                  for adv in entries:
+                      sources = [s.get("remoteId") for s in adv.get("sources") or []]
+                      pkg = adv.get("packageName") or name
+                      found.append(item(
+                          pkg, [installed.get(pkg.lower())], adv.get("severity"), adv.get("title"),
+                          advisory_id(adv.get("link"), *sources, adv.get("cve"), adv.get("advisoryId")),
+                          adv.get("link"),
+                      ))
+              return found
+
+
+          def npm_installed(lock, nodes, name):
+              versions = []
+              packages = lock.get("packages") or {}
+              for node in nodes or []:
+                  if node in packages:
+                      versions.append(packages[node].get("version"))
+              if not versions:
+                  dep = (lock.get("dependencies") or {}).get(name)
+                  if dep:
+                      versions.append(dep.get("version"))
+              return versions
+
+
+          def audit_npm(workdir):
+              proc = run(["npm", "audit", "--package-lock-only", "--json"], workdir)
+              data = parse_json(proc, "npm")
+              if "error" in data and not data.get("vulnerabilities"):
+                  err = data["error"]
+                  raise AuditError("npm audit failed: {}".format(err.get("summary") if isinstance(err, dict) else err))
+              with open(os.path.join(workdir, "package-lock.json")) as fh:
+                  lock = json.load(fh)
+              found = []
+              for name, vuln in (data.get("vulnerabilities") or {}).items():
+                  for via in vuln.get("via") or []:
+                      if not isinstance(via, dict):
+                          continue  # a dependency that is only affected through another package
+                      found.append(item(
+                          via.get("name") or name, npm_installed(lock, vuln.get("nodes"), name),
+                          via.get("severity"), via.get("title"),
+                          advisory_id(via.get("url"), via.get("source")), via.get("url"),
+                      ))
+              return found
+
+
+          def v6_advisories(advisories):
+              """npm v6 style advisories, as printed by yarn 1 and pnpm."""
+              found = []
+              for adv in advisories:
+                  found.append(item(
+                      adv.get("module_name"), [f.get("version") for f in adv.get("findings") or []],
+                      adv.get("severity"), adv.get("title"),
+                      advisory_id(adv.get("github_advisory_id"), adv.get("url"), adv.get("id")), adv.get("url"),
+                  ))
+              return found
+
+
+          def package_manager(workdir):
+              try:
+                  with open(os.path.join(workdir, "package.json")) as fh:
+                      return str(json.load(fh).get("packageManager") or "")
+              except (OSError, ValueError):
+                  return ""
+
+
+          def audit_yarn(workdir):
+              with open(os.path.join(workdir, "yarn.lock")) as fh:
+                  head = fh.read(2000)
+              if "yarn lockfile v1" in head and "__metadata:" not in head:
+                  proc = run(npx("yarn@1.22.22", "yarn") + ["audit", "--json", "--groups", "dependencies devDependencies"], workdir)
+                  advisories, summary = {}, False
+                  for line in proc.stdout.splitlines():
+                      try:
+                          msg = json.loads(line)
+                      except ValueError:
+                          continue
+                      if msg.get("type") == "auditAdvisory":
+                          adv = msg["data"]["advisory"]
+                          advisories[adv.get("id")] = adv
+                      elif msg.get("type") == "auditSummary":
+                          summary = True
+                      elif msg.get("type") == "error":
+                          raise AuditError("yarn audit failed: {}".format(str(msg.get("data"))[:200]))
+                  if not summary:
+                      raise AuditError("yarn audit failed: {}".format(first_error_line(proc)))
+                  return v6_advisories(advisories.values())
+              # Yarn 2 or later
+              pm = package_manager(workdir)
+              version = pm.split("+", 1)[0][5:] if pm.startswith("yarn@") and not pm.startswith("yarn@1.") else "4"
+              proc = run(npx("@yarnpkg/cli-dist@" + version, "yarn") + ["npm", "audit", "--all", "--recursive", "--json"], workdir)
+              found, parsed = [], False
+              for line in proc.stdout.splitlines():
+                  try:
+                      msg = json.loads(line)
+                  except ValueError:
+                      continue
+                  parsed = True
+                  child = msg.get("children") or {}
+                  if not isinstance(child, dict) or "Severity" not in child:
+                      continue
+                  found.append(item(
+                      msg.get("value"), child.get("Tree Versions") or [], child.get("Severity"), child.get("Issue"),
+                      advisory_id(child.get("URL"), child.get("ID")), child.get("URL"),
+                  ))
+              if not parsed and proc.returncode != 0:
+                  raise AuditError("yarn npm audit failed: {}".format(first_error_line(proc)))
+              return found
+
+
+          def audit_pnpm(workdir):
+              pm = package_manager(workdir)
+              package = pm.split("+", 1)[0] if pm.startswith("pnpm@") else "pnpm@10"
+              proc = run(npx(package, "pnpm") + ["audit", "--json"], workdir)
+              data = parse_json(proc, "pnpm")
+              if "error" in data and "advisories" not in data:
+                  raise AuditError("pnpm audit failed: {}".format(str(data["error"])[:200]))
+              return v6_advisories((data.get("advisories") or {}).values())
+
+
+          AUDITS = {"composer": audit_composer, "npm": audit_npm, "yarn": audit_yarn, "pnpm": audit_pnpm}
+
+
+          def audit_repo(repo):
+              """Return (advisories, errors). Each error is (tool or None, message)."""
+              workdir = tempfile.mkdtemp(prefix="audit-")
+              try:
+                  try:
+                      files = fetch_repo_files(repo, workdir)
+                  except AuditError as err:
+                      return [], [(None, str(err))]
+                  tools = [(tool, manifest) for lock, (tool, manifest) in LOCK_FILES.items() if lock in files]
+                  if not tools:
+                      return [], [(None, "no lock file at the repo root (composer.lock, package-lock.json, yarn.lock or pnpm-lock.yaml)")]
+                  found, errors = [], []
+                  for tool, manifest in tools:
+                      if manifest not in files:
+                          errors.append((tool, "{} is missing next to the lock file".format(manifest)))
+                          continue
+                      try:
+                          results = AUDITS[tool](workdir)
+                      except AuditError as err:
+                          errors.append((tool, str(err)))
+                          continue
+                      for adv in results:
+                          adv["repo"], adv["tool"] = repo, tool
+                      log("  {}: {} advisories".format(tool, len(results)))
+                      found.extend(results)
+                  return found, errors
+              finally:
+                  shutil.rmtree(workdir, ignore_errors=True)
+
+
+          # ---------- state ----------
+
+          def state_key(adv):
+              return "{}|{}|{}|{}".format(adv["repo"], adv["tool"], adv["package"], adv["id"])
+
+
+          def load_state():
+              if not os.path.exists(STATE_PATH):
+                  return {}
+              with open(STATE_PATH) as fh:
+                  return json.load(fh).get("advisories", {})
+
+
+          def save_state(entries):
+              data = {
+                  "about": "Advisories already posted to Slack by the dependency audit. "
+                           "An entry is removed when the audit no longer reports it, so it is posted again if it comes back.",
+                  "advisories": dict(sorted(entries.items())),
+              }
+              folder = os.path.dirname(STATE_PATH)
+              if folder:
+                  os.makedirs(folder, exist_ok=True)
+              with open(STATE_PATH, "w") as fh:
+                  json.dump(data, fh, indent=2)
+                  fh.write("\n")
+
+
+          # ---------- message ----------
+
+          def esc(text):
+              return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+          def sort_key(adv):
+              return (SEVERITY_RANK.get(adv["severity"], 5), adv["package"], adv["id"])
+
+
+          def advisory_line(adv):
+              title = adv["title"] if len(adv["title"]) <= 120 else adv["title"][:117] + "..."
+              link = "<{}|{}>".format(adv["link"], esc(adv["id"])) if adv["link"] else esc(adv["id"])
+              return "• *{}* · {} · `{}` {} · {} · {}".format(
+                  adv["severity"], esc(adv["repo"]), esc(adv["package"]), esc(adv["version"]), esc(title), link)
+
+
+          def error_line(repo, tool, message):
+              what = "could not audit" + (" ({})".format(tool) if tool else "")
+              return "• :warning: {} · {}: {}".format(esc(repo), what, esc(message))
+
+
+          def plural(count, word):
+              return "{} {}{}".format(count, word, "" if count == 1 else "s")
+
+
+          def build_message(repos, new, errors):
+              caller = os.environ.get("GITHUB_REPOSITORY", "local")
+              new_repos = sorted({a["repo"] for a in new}, key=repos.index)
+              parts = []
+              if new:
+                  word = "new advisory" if len(new) == 1 else "new advisories"
+                  parts.append("{} {} in {}".format(len(new), word, plural(len(new_repos), "repo")))
+              if errors:
+                  parts.append("{} could not be audited".format(plural(len({r for r, _, _ in errors}), "repo")))
+              header = "*Dependency audit* ({}): {}".format(esc(caller), ", ".join(parts))
+              footer = "<{}|Run details>".format(RUN_URL)
+              err_lines = [error_line(*e) for e in errors]
+
+              groups = []
+              for repo in new_repos:
+                  groups.append([advisory_line(a) for a in sorted((a for a in new if a["repo"] == repo), key=sort_key)])
+              full = "\n\n".join([header] + ["\n".join(g) for g in groups] + (["\n".join(err_lines)] if err_lines else []) + [footer])
+              if len(full) <= SLACK_MAX:
+                  return full
+
+              # Too long: counts per repo, then the most severe items that fit.
+              counts = []
+              for repo in new_repos:
+                  by_sev = {}
+                  for a in new:
+                      if a["repo"] == repo:
+                          by_sev[a["severity"]] = by_sev.get(a["severity"], 0) + 1
+                  sev_text = ", ".join("{} {}".format(n, s) for s, n in sorted(by_sev.items(), key=lambda kv: SEVERITY_RANK.get(kv[0], 5)))
+                  counts.append("• {}: {}".format(esc(repo), sev_text))
+              footer = "Too many to list here. <{}|See the full list in the run summary>.".format(RUN_URL)
+              fixed = [header, "*New advisories per repo*\n" + "\n".join(counts)]
+              if err_lines:
+                  fixed.append("\n".join(err_lines))
+              budget = SLACK_MAX - len("\n\n".join(fixed + [footer])) - len("\n\n*Most severe*\n")
+              top = []
+              for a in sorted(new, key=sort_key):
+                  line = advisory_line(a)
+                  if budget - len(line) - 1 < 0:
+                      break
+                  top.append(line)
+                  budget -= len(line) + 1
+              if top:
+                  fixed.insert(2, "*Most severe*\n" + "\n".join(top))
+              return "\n\n".join(fixed + [footer])[:39000]
+
+
+          def write_summary(repos, current, new, errors):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              new_keys = {state_key(a) for a in new}
+              out = ["# Dependency audit", "",
+                     "{} repos audited. {} advisories found, {} new. {} errors.".format(
+                         len(repos), len(current), len(new), len(errors)), ""]
+              if errors:
+                  out += ["## Could not audit", ""] + ["- {} ({}): {}".format(r, t or "repo", m) for r, t, m in errors] + [""]
+              if current:
+                  out += ["## Advisories", "", "| New | Repo | Package | Version | Severity | Title | Advisory |",
+                          "|---|---|---|---|---|---|---|"]
+                  for a in sorted(current, key=lambda a: (repos.index(a["repo"]),) + sort_key(a)):
+                      cell = lambda s: str(s).replace("|", "\\|")
+                      out.append("| {} | {} | `{}` | {} | {} | {} | {} |".format(
+                          "yes" if state_key(a) in new_keys else "", a["repo"], cell(a["package"]), cell(a["version"]),
+                          a["severity"], cell(a["title"]), "[{}]({})".format(a["id"], a["link"]) if a["link"] else a["id"]))
+              with open(path, "a") as fh:
+                  fh.write("\n".join(out) + "\n")
+
+
+          def post_to_slack(text):
+              if not WEBHOOK:
+                  raise SystemExit("SLACK_WEBHOOK_URL is not set")
+              body = json.dumps({"text": text, "unfurl_links": False, "unfurl_media": False}).encode()
+              req = urllib.request.Request(WEBHOOK, data=body, headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      if resp.status != 200:
+                          raise SystemExit("Slack answered HTTP {}".format(resp.status))
+              except urllib.error.HTTPError as err:
+                  raise SystemExit("Slack answered HTTP {}".format(err.code))
+              except urllib.error.URLError as err:
+                  raise SystemExit("Slack not reachable: {}".format(err.reason))
+
+
+          # ---------- main ----------
+
+          def main():
+              repos = read_repo_list()
+              old = load_state()
+              current, errors, failed = [], [], set()
+              for repo in repos:
+                  log("{}:".format(repo))
+                  found, repo_errors = audit_repo(repo)
+                  for tool, message in repo_errors:
+                      log("  ERROR {}: {}".format(tool or "repo", message))
+                      errors.append((repo, tool, message))
+                      failed.add((repo, tool))
+                  current.extend(found)
+
+              # One entry per advisory, even if a tool lists it twice.
+              unique = {}
+              for adv in current:
+                  unique.setdefault(state_key(adv), adv)
+              current = list(unique.values())
+              new = [a for k, a in unique.items() if k not in old]
+
+              # Keep what we reported. Drop entries the audit no longer reports, so they are
+              # posted again if they come back. Keep entries of repos or tools that failed today.
+              entries = {k: old.get(k, {"first_reported": TODAY}) for k in unique}
+              for key, value in old.items():
+                  repo, tool = key.split("|")[:2]
+                  if repo in repos and ((repo, None) in failed or (repo, tool) in failed):
+                      entries.setdefault(key, value)
+
+              write_summary(repos, current, new, errors)
+              log("\n{} advisories found, {} new, {} errors.".format(len(current), len(new), len(errors)))
+
+              if not new and not errors:
+                  log("Nothing new: no Slack message.")
+                  message = None
+              else:
+                  message = build_message(repos, new, errors)
+
+              if DRY_RUN:
+                  log("\nDry run: no Slack post and no state change.")
+                  if message:
+                      log("Slack message ({} characters):\n-----\n{}\n-----".format(len(message), message))
+                  return
+              if message:
+                  post_to_slack(message)
+                  log("Posted to Slack.")
+              save_state(entries)
+
+
+          if __name__ == "__main__":
+              main()
+          # --- audit script end ---
+
+      - name: Commit the state file, or a heartbeat
+        if: ${{ !inputs.dry_run }}
+        env:
+          STATE_PATH: ${{ inputs.state_path }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain -- "$STATE_PATH")" ]; then
+            git add -- "$STATE_PATH"
+            git commit -q -m "Update dependency audit state" -m "Record the advisories reported by run $RUN_URL."
+          else
+            # GitHub disables scheduled workflows after 60 days without activity.
+            last=$(git log -1 --format=%ct)
+            if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+              date -u +%Y-%m-%d > .github/heartbeat
+              git add .github/heartbeat
+              git commit -q -m "Keep the scheduled audit active" -m "No commit in the last 30 days. GitHub disables scheduled workflows after 60 days without activity."
+            fi
+          fi
+          if [ "$(git rev-list --count "origin/$GITHUB_REF_NAME..HEAD")" = "0" ]; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          for _ in 1 2 3; do
+            git push -q origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            git pull -q --rebase origin "$GITHUB_REF_NAME"
+          done
+          exit 1
+
+      - name: Report a failed run to Slack
+        if: ${{ failure() && !inputs.dry_run }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          text=":x: *Dependency audit* ($GITHUB_REPOSITORY) failed. There are no results today. <$RUN_URL|Run details>"
+          jq -n --arg text "$text" '{text: $text}' \
+            | curl -sS --fail -o /dev/null -X POST -H "Content-Type: application/json" --data @- "$SLACK_WEBHOOK_URL"
