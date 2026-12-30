@@ -44,6 +44,8 @@ Short sentences, plain words, no marketing tone. The Slack message must read at 
 ## Hardening
 
 - Actions are pinned by full commit SHA with a version comment, for example `actions/checkout@<sha> # v7.0.1`.
+- Dependabot (`.github/dependabot.yml`) proposes updates to the pinned actions once a month, in one grouped PR.
+  When one changes `audit.yml`, it needs a new release tag, because callers pin by SHA.
 - Permissions: `contents: write` only, in the job that commits `state.json`.
 - `timeout-minutes: 10` on the job.
 - No `pull_request` or `pull_request_target` trigger in this repo.
