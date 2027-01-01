@@ -55,21 +55,6 @@
     "albertoarena/filament-truss-demo|composer|openspout/openspout|GHSA-2fvc-2hc6-3v92": {
       "first_reported": "2026-12-31"
     },
-    "albertoarena/filament-truss|npm|ws|GHSA-25qv-j4h4-x525": {
-      "first_reported": "2026-12-31"
-    },
-    "albertoarena/filament-truss|npm|ws|GHSA-37g9-w4hg-h9qr": {
-      "first_reported": "2026-12-30"
-    },
-    "albertoarena/filament-truss|npm|ws|GHSA-8862-65x6-997w": {
-      "first_reported": "2026-12-31"
-    },
-    "albertoarena/filament-truss|npm|ws|GHSA-rx28-c24h-x234": {
-      "first_reported": "2026-12-31"
-    },
-    "albertoarena/filament-truss|npm|ws|GHSA-w7p6-25gg-jppr": {
-      "first_reported": "2026-12-31"
-    },
     "albertoarena/laravel-event-sourcing-generator|composer|egulias/email-validator|GHSA-8fc8-4g95-gg3h": {
       "first_reported": "2026-12-30"
     },
